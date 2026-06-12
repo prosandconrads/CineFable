@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CineFable</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎬</text></svg>" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="layout">
+    <!-- ============ LEFT: inputs & parameters ============ -->
+    <aside class="panel">
+      <header class="panel-header">
+        <h1>CineFable</h1>
+        <span class="subtitle">powered by fal.ai</span>
+      </header>
+
+      <div class="mode-tabs">
+        <button id="tab-image" class="mode-tab active" data-mode="image">🍌 Image</button>
+        <button id="tab-video" class="mode-tab" data-mode="video">🐴 Video</button>
+      </div>
+
+      <!-- ===== Mode 1: Nano Banana Pro ===== -->
+      <section id="form-image" class="mode-form">
+        <div class="model-badge">Nano Banana Pro</div>
+
+        <label class="field">
+          <span>Prompt</span>
+          <textarea id="img-prompt" rows="4" placeholder="A neon-lit street market in the rain, cinematic wide shot…"></textarea>
+        </label>
+
+        <div class="field">
+          <span>Reference images <small>(optional — switches to edit mode)</small></span>
+          <div id="ref-dropzone" class="dropzone">
+            <div id="img-refs" class="ref-grid"></div>
+            <label class="upload-tile" for="img-ref-input">+ Add reference <small>or drag an image from the gallery</small></label>
+          </div>
+          <input type="file" id="img-ref-input" accept="image/*" multiple hidden />
+        </div>
+
+        <div class="row">
+          <label class="field">
+            <span>Aspect ratio</span>
+            <select id="img-aspect">
+              <option value="auto">auto</option>
+              <option value="21:9">21:9</option>
+              <option value="16:9" selected>16:9</option>
+              <option value="3:2">3:2</option>
+              <option value="4:3">4:3</option>
+              <option value="5:4">5:4</option>
+              <option value="1:1">1:1</option>
+              <option value="4:5">4:5</option>
+              <option value="3:4">3:4</option>
+              <option value="2:3">2:3</option>
+              <option value="9:16">9:16</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Resolution</span>
+            <select id="img-resolution">
+              <option value="1K" selected>1K</option>
+              <option value="2K">2K</option>
+              <option value="4K">4K</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="row">
+          <label class="field">
+            <span>Images</span>
+            <select id="img-num">
+              <option value="1" selected>1</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Format</span>
+            <select id="img-format">
+              <option value="png" selected>png</option>
+              <option value="jpeg">jpeg</option>
+              <option value="webp">webp</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Seed</span>
+            <input type="number" id="img-seed" placeholder="random" />
+          </label>
+        </div>
+
+        <button id="img-generate" class="generate-btn">Generate Image</button>
+      </section>
+
+      <!-- ===== Mode 2: Happy Horse ===== -->
+      <section id="form-video" class="mode-form" hidden>
+        <div class="model-badge horse">Happy Horse 1.0 · image → video</div>
+
+        <div class="field">
+          <span>First frame image <small>(required)</small></span>
+          <div id="vid-source" class="source-preview empty">
+            <label class="upload-tile big" for="vid-source-input">+ Upload image<br /><small>or click 🐴 on a gallery image</small></label>
+          </div>
+          <input type="file" id="vid-source-input" accept="image/jpeg,image/png,image/bmp,image/webp" hidden />
+        </div>
+
+        <label class="field">
+          <span>Prompt <small>(optional — guides motion, audio &amp; lip-sync)</small></span>
+          <textarea id="vid-prompt" rows="4" placeholder="The camera slowly pushes in as she turns and says “welcome back”…"></textarea>
+        </label>
+
+        <div class="row">
+          <label class="field">
+            <span>Resolution</span>
+            <select id="vid-resolution">
+              <option value="720p">720p</option>
+              <option value="1080p" selected>1080p</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Duration</span>
+            <select id="vid-duration"></select>
+          </label>
+          <label class="field">
+            <span>Seed</span>
+            <input type="number" id="vid-seed" placeholder="random" />
+          </label>
+        </div>
+
+        <button id="vid-generate" class="generate-btn horse">Generate Video</button>
+      </section>
+
+      <footer class="panel-footer">
+        <details id="key-settings">
+          <summary>⚙ API key</summary>
+          <div class="key-row">
+            <input type="password" id="fal-key" placeholder="fal.ai API key" />
+            <button id="save-key">Save</button>
+          </div>
+          <small id="key-status"></small>
+        </details>
+      </footer>
+    </aside>
+
+    <!-- ============ RIGHT: gallery ============ -->
+    <main class="gallery-pane">
+      <div class="gallery-header">
+        <div class="gallery-tabs">
+          <button class="gallery-tab" data-gview="image">Images</button>
+          <button class="gallery-tab" data-gview="video">Videos</button>
+        </div>
+        <button id="clear-gallery" title="Clear this view">Clear</button>
+      </div>
+      <div id="gallery" class="gallery"></div>
+      <p id="gallery-empty" class="gallery-empty">Nothing here yet — generate something ✨</p>
+    </main>
+
+    <!-- ============ BOTTOM: story panel ============ -->
+    <section class="story">
+      <div class="story-bar">
+        <span class="story-title">Story</span>
+        <span id="story-count" class="story-count"></span>
+        <button id="story-clear" title="Remove all shots">Clear</button>
+      </div>
+      <div id="story-strip" class="story-strip">
+        <p id="story-hint" class="story-hint">Drag images here from the gallery to build your story, then drag shots up or down to reorder.</p>
+      </div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
