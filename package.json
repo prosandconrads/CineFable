@@ -1,0 +1,14 @@
+{
+  "name": "cinefable",
+  "version": "1.0.0",
+  "description": "Local server and UI for generating and stitching AI video clips via the fal.ai queue API",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "private": true,
+  "license": "UNLICENSED"
+}
