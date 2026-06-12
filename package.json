@@ -1,7 +1,7 @@
 {
   "name": "cinefable",
   "version": "1.0.0",
-  "description": "Local server and UI for generating and stitching AI video clips via the fal.ai queue API",
+  "description": "UI for generating AI images and video clips via the fal.ai queue API — runs locally or on Vercel",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
