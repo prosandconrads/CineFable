@@ -46,7 +46,7 @@ async function readJsonBody(req) {
 }
 
 function falKey(req) {
-  return SERVER_KEY || req.headers["x-fal-key"] || null;
+  return req.headers["x-fal-key"] || SERVER_KEY || null;
 }
 
 // Queue status/result URLs use only the app's first two path segments

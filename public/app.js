@@ -29,10 +29,10 @@ async function initConfig() {
 
 function updateKeyStatus() {
   const stored = localStorage.getItem("cinefable-fal-key");
-  $("key-status").textContent = hasServerKey
-    ? "Server has FAL_KEY configured — no key needed here."
-    : stored
-      ? "Using key saved in this browser."
+  $("key-status").textContent = stored
+    ? "Using key saved in this browser."
+    : hasServerKey
+      ? "Server has FAL_KEY configured — no key needed here."
       : "No key found. Paste your fal.ai key above.";
 }
 
@@ -512,10 +512,17 @@ function renderStory() {
     div.className = "shot";
     div.draggable = true;
     div.title = shot.prompt || "";
-    div.innerHTML =
-      `<img src="${shot.url}" alt="shot ${i + 1}" />
-       <span class="shot-number">${i + 1}</span>
-       <button class="shot-remove" title="Remove shot">×</button>`;
+    const img = document.createElement("img");
+    img.src = shot.url;
+    img.alt = `shot ${i + 1}`;
+    const number = document.createElement("span");
+    number.className = "shot-number";
+    number.textContent = String(i + 1);
+    const remove = document.createElement("button");
+    remove.className = "shot-remove";
+    remove.title = "Remove shot";
+    remove.textContent = "×";
+    div.append(img, number, remove);
 
     div.querySelector(".shot-remove").addEventListener("click", (e) => {
       e.stopPropagation();
