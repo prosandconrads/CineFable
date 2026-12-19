@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
   <title>CineFable</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎬</text></svg>" />
   <link rel="stylesheet" href="style.css" />
@@ -16,27 +17,27 @@
         <span class="subtitle">powered by fal.ai</span>
       </header>
 
-      <div class="mode-tabs">
-        <button id="tab-image" class="mode-tab active" data-mode="image">🍌 Image</button>
-        <button id="tab-video" class="mode-tab" data-mode="video">🐴 Video</button>
+      <div class="mode-tabs" role="tablist" aria-label="Generation mode">
+        <button type="button" id="tab-image" class="mode-tab active" role="tab" aria-selected="true" aria-controls="form-image" data-mode="image">🍌 Image</button>
+        <button type="button" id="tab-video" class="mode-tab" role="tab" aria-selected="false" aria-controls="form-video" data-mode="video">🐴 Video</button>
       </div>
 
       <!-- ===== Mode 1: Nano Banana Pro ===== -->
-      <section id="form-image" class="mode-form">
+      <form id="form-image" class="mode-form" role="tabpanel" aria-labelledby="tab-image" novalidate>
         <div class="model-badge">Nano Banana Pro</div>
 
         <label class="field">
           <span>Prompt</span>
-          <textarea id="img-prompt" rows="4" placeholder="A neon-lit street market in the rain, cinematic wide shot…"></textarea>
+          <textarea id="img-prompt" rows="4" maxlength="50000" placeholder="A neon-lit street market in the rain, cinematic wide shot…"></textarea>
         </label>
 
         <div class="field">
           <span>Reference images <small>(optional — switches to edit mode)</small></span>
           <div id="ref-dropzone" class="dropzone">
             <div id="img-refs" class="ref-grid"></div>
-            <label class="upload-tile" for="img-ref-input">+ Add reference <small>or drag an image from the gallery</small></label>
+            <button type="button" id="img-ref-pick" class="upload-tile">+ Add reference <small>or use 🍌 on a gallery image</small></button>
           </div>
-          <input type="file" id="img-ref-input" accept="image/*" multiple hidden />
+          <input type="file" id="img-ref-input" accept="image/png,image/jpeg,image/webp,image/bmp,image/gif" multiple hidden />
         </div>
 
         <div class="row">
@@ -44,6 +45,8 @@
             <span>Aspect ratio</span>
             <select id="img-aspect">
               <option value="auto">auto</option>
+              <option value="8:1">8:1</option>
+              <option value="4:1">4:1</option>
               <option value="21:9">21:9</option>
               <option value="16:9" selected>16:9</option>
               <option value="3:2">3:2</option>
@@ -54,6 +57,8 @@
               <option value="3:4">3:4</option>
               <option value="2:3">2:3</option>
               <option value="9:16">9:16</option>
+              <option value="1:4">1:4</option>
+              <option value="1:8">1:8</option>
             </select>
           </label>
           <label class="field">
@@ -86,28 +91,34 @@
           </label>
           <label class="field">
             <span>Seed</span>
-            <input type="number" id="img-seed" placeholder="random" />
+            <input type="number" id="img-seed" min="0" max="2147483647" step="1" placeholder="random" />
           </label>
         </div>
 
-        <button id="img-generate" class="generate-btn">Generate Image</button>
-      </section>
+        <p id="img-error" class="form-error" role="alert" hidden></p>
+        <button type="submit" id="img-generate" class="generate-btn">Generate Image</button>
+      </form>
 
       <!-- ===== Mode 2: Happy Horse ===== -->
-      <section id="form-video" class="mode-form" hidden>
+      <form id="form-video" class="mode-form" role="tabpanel" aria-labelledby="tab-video" novalidate hidden>
         <div class="model-badge horse">Happy Horse 1.0 · image → video</div>
 
         <div class="field">
           <span>First frame image <small>(required)</small></span>
-          <div id="vid-source" class="source-preview empty">
-            <label class="upload-tile big" for="vid-source-input">+ Upload image<br /><small>or click 🐴 on a gallery image</small></label>
+          <div id="vid-source" class="source-preview">
+            <button type="button" id="vid-source-pick" class="upload-tile big">+ Upload image<br /><small>or use 🐴 on a gallery image or story shot</small></button>
+            <div id="vid-source-filled" hidden>
+              <img id="vid-source-img" alt="First frame" />
+              <button type="button" id="vid-source-remove" class="remove-source">Remove</button>
+            </div>
           </div>
+          <small id="vid-shot-note" class="field-note" hidden></small>
           <input type="file" id="vid-source-input" accept="image/jpeg,image/png,image/bmp,image/webp" hidden />
         </div>
 
         <label class="field">
           <span>Prompt <small>(optional — guides motion, audio &amp; lip-sync)</small></span>
-          <textarea id="vid-prompt" rows="4" placeholder="The camera slowly pushes in as she turns and says “welcome back”…"></textarea>
+          <textarea id="vid-prompt" rows="4" maxlength="2500" placeholder="The camera slowly pushes in as she turns and says “welcome back”…"></textarea>
         </label>
 
         <div class="row">
@@ -124,50 +135,91 @@
           </label>
           <label class="field">
             <span>Seed</span>
-            <input type="number" id="vid-seed" placeholder="random" />
+            <input type="number" id="vid-seed" min="0" max="2147483647" step="1" placeholder="random" />
           </label>
         </div>
 
-        <button id="vid-generate" class="generate-btn horse">Generate Video</button>
-      </section>
+        <p id="vid-error" class="form-error" role="alert" hidden></p>
+        <button type="submit" id="vid-generate" class="generate-btn horse">Generate Video</button>
+      </form>
 
       <footer class="panel-footer">
         <details id="key-settings">
           <summary>⚙ API key</summary>
-          <div class="key-row">
-            <input type="password" id="fal-key" placeholder="fal.ai API key" />
-            <button id="save-key">Save</button>
+
+          <div id="server-access" hidden>
+            <form id="unlock-form" class="key-row" novalidate>
+              <input type="password" id="app-password" placeholder="Access password" aria-label="Access password" autocomplete="current-password" />
+              <button type="submit">Unlock</button>
+            </form>
+            <button type="button" id="lock-btn" class="link-btn" hidden>Lock the shared key</button>
           </div>
-          <small id="key-status"></small>
+
+          <form id="key-form" novalidate>
+            <div class="key-row">
+              <input type="password" id="fal-key" placeholder="Your fal.ai API key" aria-label="Your fal.ai API key" autocomplete="off" spellcheck="false" />
+              <button type="submit">Save</button>
+            </div>
+            <label class="check">
+              <input type="checkbox" id="remember-key" />
+              Remember on this device
+            </label>
+          </form>
+          <button type="button" id="forget-key" class="link-btn" hidden>Forget my key</button>
+
+          <small id="key-status" role="status"></small>
         </details>
       </footer>
     </aside>
 
-    <!-- ============ RIGHT: gallery ============ -->
+    <!-- ============ CENTER: gallery ============ -->
     <main class="gallery-pane">
       <div class="gallery-header">
         <div class="gallery-tabs">
-          <button class="gallery-tab" data-gview="image">Images</button>
-          <button class="gallery-tab" data-gview="video">Videos</button>
+          <button type="button" class="gallery-tab" data-gview="image">Images</button>
+          <button type="button" class="gallery-tab" data-gview="video">Videos</button>
         </div>
-        <button id="clear-gallery" title="Clear this view">Clear</button>
+        <div class="gallery-tools">
+          <button type="button" id="download-all" class="bar-btn" title="Save every file in this view to your downloads folder" hidden>⬇ Save all</button>
+          <button type="button" id="clear-gallery" class="bar-btn danger" title="Remove finished items from this view">Clear</button>
+        </div>
       </div>
       <div id="gallery" class="gallery"></div>
       <p id="gallery-empty" class="gallery-empty">Nothing here yet — generate something ✨</p>
     </main>
 
-    <!-- ============ BOTTOM: story panel ============ -->
-    <section class="story">
+    <!-- ============ RIGHT: story panel ============ -->
+    <section class="story" aria-label="Story">
       <div class="story-bar">
         <span class="story-title">Story</span>
         <span id="story-count" class="story-count"></span>
-        <button id="story-clear" title="Remove all shots">Clear</button>
+        <button type="button" id="story-play" class="bar-btn play" title="Play the story in order" disabled>▶ Play</button>
+        <button type="button" id="story-clear" class="bar-btn danger" title="Remove all shots">Clear</button>
       </div>
       <div id="story-strip" class="story-strip">
-        <p id="story-hint" class="story-hint">Drag images here from the gallery to build your story, then drag shots up or down to reorder.</p>
+        <p id="story-hint" class="story-hint">Add images with 🎬 (or drag them here) to build a shot list. Use 🐴 on a shot to animate it, then ▶ Play to watch the story.</p>
       </div>
     </section>
   </div>
+
+  <!-- ============ story player ============ -->
+  <dialog id="player" class="player" aria-label="Story player">
+    <div class="player-stage">
+      <img id="player-image" alt="" hidden />
+      <video id="player-video" playsinline hidden></video>
+    </div>
+    <div class="player-bar">
+      <span id="player-caption" class="player-caption"></span>
+      <div class="player-controls">
+        <button type="button" id="player-prev" title="Previous shot" aria-label="Previous shot">⏮</button>
+        <button type="button" id="player-toggle" title="Pause" aria-label="Pause">⏸</button>
+        <button type="button" id="player-next" title="Next shot" aria-label="Next shot">⏭</button>
+        <button type="button" id="player-close" title="Close" aria-label="Close player">✕</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="app.js"></script>
 </body>
