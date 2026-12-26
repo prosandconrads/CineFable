@@ -120,6 +120,9 @@ test("validateInput refuses anything outside the allowed shape", () => {
   rejects(EDIT, { prompt: "hello", image_urls: ["javascript:alert(1)"] }, /https/);
   rejects(EDIT, { prompt: "hello", image_urls: ["data:text/html;base64,PHNjcmlwdD4="] }, /https/);
   rejects(VIDEO, { prompt: "pan left" }, /image_url is required/);
+  rejects(VIDEO, { image_url: "https://user:secret@v3.fal.media/frame.png" }, /https/);
+  rejects(VIDEO, { image_url: "data:image/gif;base64,R0lGODlh" }, /first frame/);
+  rejects(VIDEO, { image_url: "data:image/jpeg;base64," + Buffer.alloc(10_000_001).toString("base64") }, /10 MB/);
   rejects(VIDEO, { image_url: PNG, duration: 60 }, /duration/);
   rejects(VIDEO, { image_url: PNG, resolution: "4K" }, /resolution/);
   rejects(VIDEO, { image_url: PNG, seed: -1 }, /seed/);

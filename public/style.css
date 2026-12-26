@@ -201,6 +201,9 @@ textarea:focus, select:focus, input:focus { outline: 1px solid var(--accent); }
 
 .panel-footer { margin-top: auto; }
 .panel-footer summary { color: var(--muted); font-size: 0.85rem; cursor: pointer; }
+.estimate { margin: 0 0 4px; color: #c5c5c5; font-size: 0.85rem; }
+.acknowledge { margin-bottom: 12px; }
+#unsafe-context { max-width: 38rem; margin: 20vh auto; padding: 20px; font-size: 1rem; }
 .key-row { display: flex; gap: 8px; margin-top: 8px; }
 .key-row button {
   background: var(--panel-2);
@@ -247,9 +250,36 @@ textarea:focus, select:focus, input:focus { outline: 1px solid var(--accent); }
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 16px;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
 }
-.gallery-tabs, .gallery-tools { display: flex; gap: 8px; }
+.gallery-tabs, .gallery-tools { display: flex; gap: 8px; flex-wrap: wrap; }
+.backup-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+#backup-status { font-size: 0.8rem; color: #bcbcbc; margin-right: auto; }
+#backup-status.warning { color: var(--accent); }
+.attach-dialog {
+  margin: auto;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  width: min(92vw, 420px);
+  padding: 20px;
+}
+.attach-dialog::backdrop { background: rgb(0 0 0 / 70%); }
+.attach-dialog h2 { font-size: 1.1rem; margin-bottom: 18px; }
+.attach-dialog p { color: #ccc; font-size: 0.9rem; margin-bottom: 20px; }
+.attach-dialog .row { justify-content: flex-end; }
+.attach-dialog button { min-height: 36px; }
 .gallery-tab {
   background: var(--panel);
   border: 1px solid var(--border);
@@ -282,7 +312,7 @@ textarea:focus, select:focus, input:focus { outline: 1px solid var(--accent); }
 /* row-major flow: newest top-left, reading order left-to-right then down */
 .gallery {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   gap: 16px;
   align-items: start;
 }
@@ -575,6 +605,7 @@ textarea:focus, select:focus, input:focus { outline: 1px solid var(--accent); }
 .player-controls button:hover { border-color: var(--accent); }
 
 /* ============ notices ============ */
+.toast a { color: var(--accent); }
 .toast {
   position: fixed;
   left: 50%;
@@ -601,6 +632,13 @@ textarea:focus, select:focus, input:focus { outline: 1px solid var(--accent); }
   }
   .panel { border-right: none; border-bottom: 1px solid var(--border); }
   .story { border-left: none; border-top: 1px solid var(--border); max-height: 50vh; }
+  .gallery-pane { padding: 16px; }
+  .gallery-header .bar-btn, .gallery-tab { padding: 8px; }
+  .story-strip { min-height: 100px; }
+  .card .actions button, .shot .shot-tools button, .bar-btn { min-height: 36px; min-width: 36px; }
+  .shot .shot-remove { width: 30px; height: 30px; }
+  .shot .shot-video { padding: 8px 6px; }
+  .shot img { min-height: 85px; object-fit: contain; }
 }
 
 @media (prefers-reduced-motion: reduce) {

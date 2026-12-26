@@ -4,15 +4,17 @@
 "use strict";
 
 const http = require("node:http");
+const https = require("node:https");
 const fs = require("node:fs");
 const path = require("node:path");
 
 const lib = require("./api/_lib.js");
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = Number(lib.setting("PORT")) || 3000;
 // Loopback by default, so the key in .env is not offered to the whole network.
-const HOST = process.env.HOST || "127.0.0.1";
+const HOST = lib.setting("HOST") || "127.0.0.1";
 const PUBLIC_DIR = path.join(__dirname, "public");
+const PUBLIC_ROOT = fs.realpathSync(PUBLIC_DIR);
 const LOOPBACK_BINDS = new Set(["127.0.0.1", "::1", "localhost"]);
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
@@ -70,30 +72,54 @@ function resolveStatic(pathname) {
   return filePath;
 }
 
-function serveStatic(req, res, pathname) {
+async function serveStatic(req, res, pathname) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     return send(res, 405, "Method not allowed", { Allow: "GET, HEAD" });
   }
   const filePath = resolveStatic(pathname);
   const type = filePath && MIME[path.extname(filePath).toLowerCase()];
   if (!type) return send(res, 404, "Not found");
-  fs.stat(filePath, (err, stat) => {
-    if (err || !stat.isFile()) return send(res, 404, "Not found");
-    res.writeHead(200, {
-      ...lib.SECURITY_HEADERS,
-      "Content-Type": type,
-      "Content-Length": stat.size,
-      "Cache-Control": "no-cache",
-    });
-    if (req.method === "HEAD") return res.end();
-    fs.createReadStream(filePath)
-      .on("error", () => res.destroy())
-      .pipe(res);
+  let actual, stat;
+  try {
+    actual = await fs.promises.realpath(filePath);
+    // A link inside public/ must never expose a server file or TLS key.
+    if (!actual.startsWith(PUBLIC_ROOT + path.sep) || MIME[path.extname(actual).toLowerCase()] !== type) {
+      return send(res, 404, "Not found");
+    }
+    stat = await fs.promises.stat(actual);
+  } catch {
+    return send(res, 404, "Not found");
+  }
+  if (!stat.isFile()) return send(res, 404, "Not found");
+  res.writeHead(200, {
+    ...lib.SECURITY_HEADERS,
+    "Content-Type": type,
+    "Content-Length": stat.size,
+    "Cache-Control": "no-cache",
   });
+  if (req.method === "HEAD") return res.end();
+  fs.createReadStream(actual)
+    .on("error", () => res.destroy())
+    .pipe(res);
 }
 
-function createServer({ loopbackOnly = true } = {}) {
-  return http.createServer(async (req, res) => {
+function readTlsFile(filename) {
+  const absolute = fs.realpathSync(filename);
+  const relative = path.relative(PUBLIC_ROOT, absolute);
+  if (!path.isAbsolute(relative) && !relative.startsWith(".." + path.sep)) {
+    throw new Error("Keep TLS files outside public/.");
+  }
+  return fs.readFileSync(absolute);
+}
+
+function createServer({ loopbackOnly = true, certFile, keyFile } = {}) {
+  // Refuse a partial TLS configuration or a network bind over plain HTTP.
+  // Both personal API keys and access passwords travel over this connection.
+  if ((!loopbackOnly || certFile || keyFile) && (!certFile || !keyFile)) {
+    throw new Error("HTTPS requires both TLS_CERT_FILE and TLS_KEY_FILE. Use 127.0.0.1 for local HTTP.");
+  }
+
+  async function handle(req, res) {
     try {
       if (loopbackOnly && !hostAllowed(req)) return send(res, 403, "Forbidden");
       const { pathname } = new URL(req.url, "http://localhost");
@@ -102,13 +128,19 @@ function createServer({ loopbackOnly = true } = {}) {
       } else if (pathname.startsWith("/api/")) {
         lib.json(res, 404, { error: "Not found." });
       } else {
-        serveStatic(req, res, pathname);
+        await serveStatic(req, res, pathname);
       }
     } catch (err) {
       console.error("[server] unexpected error:", err);
       send(res, 500, "Internal server error");
     }
-  });
+  }
+  if (!certFile) return http.createServer(handle);
+  return https.createServer({
+    minVersion: "TLSv1.2",
+    cert: readTlsFile(certFile),
+    key: readTlsFile(keyFile),
+  }, handle);
 }
 
 function start() {
@@ -116,9 +148,11 @@ function start() {
   // Only a loopback-bound server may use FAL_KEY without a password.
   lib.config.trustedLocal = loopbackOnly;
 
-  createServer({ loopbackOnly }).listen(PORT, HOST, () => {
-    const shownHost = loopbackOnly ? "localhost" : HOST;
-    console.log(`CineFable running at http://${shownHost}:${PORT}`);
+  const certFile = lib.setting("TLS_CERT_FILE");
+  const keyFile = lib.setting("TLS_KEY_FILE");
+  createServer({ loopbackOnly, certFile, keyFile }).listen(PORT, HOST, () => {
+    const shownHost = loopbackOnly && !certFile ? "localhost" : HOST.includes(":") ? `[${HOST}]` : HOST;
+    console.log(`CineFable running at ${certFile ? "https" : "http"}://${shownHost}:${PORT}`);
     const messages = {
       none: "No FAL_KEY found — enter your key in the app settings panel.",
       open: "Using FAL_KEY from environment/.env (reachable from this machine only).",
@@ -131,6 +165,13 @@ function start() {
   });
 }
 
-if (require.main === module) start();
+if (require.main === module) {
+  try {
+    start();
+  } catch (err) {
+    console.error(`Could not start CineFable. ${err.message}`);
+    process.exitCode = 1;
+  }
+}
 
 module.exports = { createServer, resolveStatic };

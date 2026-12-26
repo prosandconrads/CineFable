@@ -21,7 +21,7 @@ const SESSION_COOKIE = "cf_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 // Headers sent with every response. vercel.json mirrors this list for the
-// static files Vercel serves itself; test/security.test.js keeps them in sync.
+// static files Vercel serves itself; tests/lib.test.js keeps them in sync.
 const SECURITY_HEADERS = {
   "Content-Security-Policy": [
     "default-src 'none'",
@@ -115,6 +115,11 @@ function json(res, status, body, extraHeaders = {}) {
 
 // ---------- request checks ----------
 
+// Only the managed proxy is trusted to report the original protocol.
+function usesHttps(req) {
+  return !!req.socket?.encrypted || (ON_VERCEL && req.headers["x-forwarded-proto"] === "https");
+}
+
 // Browsers attach cookies (and can reach a localhost server) on requests made
 // by other sites. Requiring a same-origin request with a JSON content type
 // means another site cannot spend the key through a visitor's browser.
@@ -125,12 +130,10 @@ function assertSameOrigin(req) {
   }
   const origin = req.headers.origin;
   if (origin) {
-    let originHost = null;
-    try {
-      originHost = new URL(origin).host;
-    } catch {}
-    const hosts = [req.headers.host, req.headers["x-forwarded-host"]].filter(Boolean);
-    if (!originHost || !hosts.includes(originHost)) {
+    const scheme = usesHttps(req) ? "https:" : "http:";
+    const hosts = [req.headers.host];
+    if (ON_VERCEL) hosts.push(req.headers["x-forwarded-host"]);
+    if (!hosts.some((host) => host && origin === `${scheme}//${host}`)) {
       throw new HttpError(403, "Cross-site requests are not allowed.", { code: "cross_site" });
     }
   }
@@ -287,7 +290,6 @@ function hasSession(req) {
 }
 
 function sessionCookie(req, token) {
-  const secure = req.headers["x-forwarded-proto"] === "https" || !!req.socket?.encrypted;
   const attrs = [
     `${SESSION_COOKIE}=${token || ""}`,
     "Path=/api",
@@ -295,7 +297,7 @@ function sessionCookie(req, token) {
     "SameSite=Strict",
     `Max-Age=${token ? Math.floor(SESSION_TTL_MS / 1000) : 0}`,
   ];
-  if (secure) attrs.push("Secure");
+  if (usesHttps(req)) attrs.push("Secure");
   return attrs.join("; ");
 }
 
@@ -337,7 +339,8 @@ const DATA_IMAGE_PATTERN = /^data:image\/(?:png|jpeg|webp|bmp|gif);base64,[A-Za-
 function isHttpsUrl(value) {
   if (typeof value !== "string" || value.length > 2048) return false;
   try {
-    return new URL(value).protocol === "https:";
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password;
   } catch {
     return false;
   }
@@ -380,6 +383,19 @@ const rules = {
 
 const SEED = rules.integer({ min: 0, max: 2_147_483_647 });
 
+// Never fetch caller-supplied URLs here. The browser checks the dimensions
+// of its actual first frame, and fal validates remote files when fetching.
+const checkImageRef = rules.imageRef();
+function checkFirstFrame(name, value) {
+  checkImageRef(name, value);
+  if (value.startsWith("data:")) {
+    if (value.startsWith("data:image/gif;")) throw bad("Use a JPEG, PNG, WebP or BMP first frame.");
+    const encoded = value.slice(value.indexOf(",") + 1);
+    if (Buffer.byteLength(encoded, "base64") > 10_000_000) throw bad("First frames must be 10 MB or smaller.");
+  }
+  return value;
+}
+
 const NANO_BANANA_INPUT = {
   prompt: { required: true, check: rules.string({ min: 3, max: 50_000 }) },
   num_images: { check: rules.integer({ min: 1, max: 4 }) },
@@ -396,7 +412,7 @@ const ENDPOINTS = {
     image_urls: { required: true, check: rules.imageRefList({ max: 14 }) },
   },
   "alibaba/happy-horse/image-to-video": {
-    image_url: { required: true, check: rules.imageRef() },
+    image_url: { required: true, check: checkFirstFrame },
     prompt: { check: rules.string({ max: 2500 }) },
     resolution: { check: rules.oneOf(["720p", "1080p"]) },
     duration: { check: rules.integer({ min: 3, max: 15 }) },
@@ -552,6 +568,7 @@ module.exports = {
   SESSION_COOKIE,
   ENDPOINTS,
   HttpError,
+  setting,
   config,
   serverKeyMode,
   json,

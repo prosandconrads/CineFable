@@ -115,6 +115,20 @@ test("requests from other sites are refused", async () => {
   const wrongOrigin = await post(server.port, "/api/submit", SUBMIT_BODY, { Cookie: session, Origin: "https://evil.example" });
   assert.equal(wrongOrigin.status, 403);
 
+  const wrongScheme = await post(server.port, "/api/submit", SUBMIT_BODY, {
+    Cookie: session,
+    Origin: `https://localhost:${server.port}`,
+    "X-Forwarded-Proto": "https",
+  });
+  assert.equal(wrongScheme.status, 403);
+
+  const forwardedHost = await post(server.port, "/api/submit", SUBMIT_BODY, {
+    Cookie: session,
+    Origin: "http://other.example",
+    "X-Forwarded-Host": "other.example",
+  });
+  assert.equal(forwardedHost.status, 403);
+
   // A "simple" form-style POST skips the browser's CORS preflight, so it must not be accepted.
   const formPost = await post(server.port, "/api/submit", JSON.stringify(SUBMIT_BODY), {
     Cookie: session,
@@ -273,12 +287,64 @@ test("poll turns failed jobs into FAILED with fal's reason", async () => {
   assert.deepEqual(flagged.json, { status: "FAILED", error: "Out of memory" });
   assert.equal(fal.calls.length, 1, "no result fetch when the status already carries the error");
 
-  const empty = await pollWith({ status: 200, body: { status: "COMPLETED" } }, { status: 200, body: { images: [] } });
-  assert.equal(empty.json.status, "FAILED");
+  const timeout = await pollWith(
+    { status: 200, body: { status: "COMPLETED" } },
+    { status: 504, body: { detail: "Request timed out", error_type: "request_timeout" } }
+  );
+  assert.deepEqual(timeout.json, { status: "FAILED", error: "Request timed out" });
+});
 
-  const expired = await pollWith({ status: 404, body: { detail: "Not found" } });
-  assert.equal(expired.json.status, "FAILED");
-  assert.match(expired.json.error, /about an hour/);
+test("poll keeps missing jobs available for a manual retry with the original account", async () => {
+  const missing = { status: 404, body: { status: "NOT_FOUND" } };
+  const statusMissing = await pollWith(missing);
+  const resultMissing = await pollWith({ status: 200, body: { status: "COMPLETED" } }, missing);
+  for (const res of [statusMissing, resultMissing]) {
+    assert.equal(res.json.status, "UNAVAILABLE");
+    assert.match(res.json.error, /original API key/);
+    assert.match(res.json.error, /may have expired/);
+  }
+});
+
+test("poll only reports cancellation when fal confirms it", async () => {
+  const inStatus = await pollWith({ status: 200, body: {
+    status: "COMPLETED", error: "Cancelled", error_type: "client_cancelled",
+  } });
+  assert.deepEqual(inStatus.json, { status: "CANCELLED" });
+  assert.equal(fal.calls.length, 1);
+  const completed = { status: 200, body: { status: "COMPLETED" } };
+  const inResult = await pollWith(completed, { status: 499, body: { detail: "Cancelled", type: "client_cancelled" } });
+  assert.deepEqual(inResult.json, { status: "CANCELLED" });
+  const disconnected = await pollWith(completed, {
+    status: 499, body: { detail: "Disconnected", error_type: "client_disconnected" },
+  });
+  assert.deepEqual(disconnected.json, { status: "FAILED", error: "Disconnected" });
+});
+
+test("unreadable results can be retried without submitting another job", async () => {
+  const completed = { status: 200, body: { status: "COMPLETED" } };
+  const replies = [
+    ...[200, 499, 500, 504].map((status) => ({ status, body: "<html>Bad gateway</html>" })),
+    { status: 200, body: { images: [] } },
+    { status: 200, body: { video: { url: "https://v3.fal.media/files/wrong-kind.mp4" } } },
+    { status: 500, body: { message: "Proxy unavailable" } },
+    { status: 504, body: { detail: "Gateway timeout" } },
+    { status: 200, body: { images: [{ url: "https://v3.fal.media/files/recovered.png" }] } },
+  ];
+  fal.restore();
+  fal = mockFal(({ url }) => url.endsWith("/status") ? completed : replies.shift());
+  const poll = () => post(server.port, "/api/poll", { endpoint: IMAGE, requestId: REQUEST_ID }, { "x-fal-key": USER_KEY });
+  const attempts = replies.length - 1;
+  for (let i = 0; i < attempts; i++) {
+    const res = await poll();
+    assert.equal(res.status, 502);
+    assert.equal(res.json.code, "upstream_error");
+    assert.doesNotMatch(res.text, /<html>/);
+  }
+
+  const recovered = await poll();
+  assert.equal(recovered.json.status, "COMPLETED");
+  assert.equal(recovered.json.result.images[0].url, "https://v3.fal.media/files/recovered.png");
+  assert.ok(fal.calls.every(({ method, url }) => method === "GET" && url.includes(REQUEST_ID)));
 });
 
 test("poll treats a lagging result as still in progress, and outages as retryable", async () => {
@@ -315,13 +381,21 @@ test("cancel maps fal's outcomes", async () => {
   ];
   for (const [status, expected] of outcomes) {
     fal.restore();
-    fal = mockFal(() => ({ status, body: { status: "whatever" } }));
+    fal = mockFal(() => ({ status, body: { status: status === 200 ? "OK" : expected } }));
     const res = await post(server.port, "/api/cancel", { endpoint: EDIT, requestId: REQUEST_ID }, { "x-fal-key": USER_KEY });
     assert.equal(res.status, 200);
     assert.deepEqual(res.json, { status: expected });
     assert.equal(fal.calls[0].method, "PUT");
     assert.equal(fal.calls[0].url, `https://queue.fal.run/fal-ai/nano-banana-pro/requests/${REQUEST_ID}/cancel`);
   }
+});
+
+test("cancel never assumes a blank or malformed 200 response confirms removal", async () => {
+  fal.restore();
+  fal = mockFal(() => ({ status: 200, body: "<html>Bad gateway</html>" }));
+  const res = await post(server.port, "/api/cancel", { endpoint: EDIT, requestId: REQUEST_ID }, { "x-fal-key": USER_KEY });
+  assert.equal(res.status, 502);
+  assert.equal(res.json.code, "upstream_error");
 });
 
 test("cancel needs a key like every other route", async () => {
