@@ -4,6 +4,7 @@
 "use strict";
 
 const http = require("node:http");
+const https = require("node:https");
 
 const lib = require("../api/_lib.js");
 const { createServer } = require("../server.js");
@@ -29,7 +30,7 @@ async function startServer(options) {
   };
 }
 
-function call(port, { method = "GET", path = "/", headers = {}, body } = {}) {
+function call(port, { method = "GET", path = "/", headers = {}, body, ca } = {}) {
   return new Promise((resolve, reject) => {
     let payload = null;
     if (body !== undefined) {
@@ -45,8 +46,9 @@ function call(port, { method = "GET", path = "/", headers = {}, body } = {}) {
     };
     // Passing a header as undefined removes a default (e.g. Content-Length).
     for (const name of Object.keys(merged)) if (merged[name] === undefined) delete merged[name];
-    const req = http.request(
-      { host: "127.0.0.1", port, method, path, headers: merged },
+    const transport = ca ? https : http;
+    const req = transport.request(
+      { host: "127.0.0.1", port, method, path, headers: merged, ca },
       (res) => {
         const chunks = [];
         res.on("data", (chunk) => chunks.push(chunk));

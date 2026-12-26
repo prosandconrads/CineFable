@@ -6,6 +6,9 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+const secureContextReady = window.isSecureContext && typeof crypto.randomUUID === "function";
+$("unsafe-context").hidden = secureContextReady;
+document.querySelector(".layout").hidden = !secureContextReady;
 
 const ENDPOINTS = {
   imageText: "fal-ai/nano-banana-pro",
@@ -64,7 +67,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function isRemoteUrl(value) {
   if (typeof value !== "string" || value.length > 2048) return false;
   try {
-    return new URL(value).protocol === "https:";
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password;
   } catch {
     return false;
   }
@@ -133,8 +137,12 @@ function setSelect(id, value) {
 let refImages = []; // data URIs or https URLs for nano banana edit mode
 let videoSource = null; // data URI or https URL for the happy horse first frame
 let videoShotId = null; // story shot the next video should be attached to
-let gallery = readArray(STORE.gallery).map(cleanGalleryItem).filter(Boolean);
-let story = readArray(STORE.story).map(cleanShot).filter(Boolean);
+let gallery = [];
+let story = [];
+let project;
+let initialized = false;
+let storageFailed = false;
+let configLoaded = false;
 let galleryView = readView();
 
 // What the server told us about reaching fal (see /api/config).
@@ -192,7 +200,8 @@ function cleanGalleryItem(raw) {
       endpoint: raw.endpoint,
       aspect: /^\d{1,4} \/ \d{1,4}$/.test(raw.aspect) ? raw.aspect : "16 / 9",
       shotId: cleanId(raw.shotId),
-      message: "Reconnecting…",
+      cancelling: raw.cancelling === true,
+      message: raw.cancelling === true ? "Cancellation requested — checking for a result…" : "Reconnecting…",
     };
   }
   return null;
@@ -208,24 +217,85 @@ function cleanShot(raw) {
   };
 }
 
-function saveGallery() {
-  const rows = [];
-  for (const g of gallery) {
-    const shared = { id: g.id, kind: g.kind, prompt: g.prompt, ts: g.ts, params: g.params, sourceUrl: g.sourceUrl };
-    if (g.status === "done") {
-      rows.push({ ...shared, status: "done", url: g.url, width: g.width, height: g.height });
-    } else if ((g.status === "pending" || g.status === "stalled") && g.requestId) {
-      // Kept so a reload can resume the job instead of losing a paid result.
-      rows.push({ ...shared, status: "pending", requestId: g.requestId, endpoint: g.endpoint, aspect: g.aspect, shotId: g.shotId });
+// Explicitly pick the fields written to disk. Uploaded inputs and credentials
+// stay out of project records, including while a job is in progress.
+function savedCard(item) {
+  const { id, kind, prompt, ts, params, sourceUrl, status } = item;
+  const shared = { id, kind, prompt, ts, params, sourceUrl, status };
+  if (status === "done") return { ...shared, url: item.url, width: item.width, height: item.height };
+  return {
+    ...shared, status: "pending", requestId: item.requestId, endpoint: item.endpoint,
+    aspect: item.aspect, shotId: item.shotId, cancelling: !!item.cancelling,
+  };
+}
+
+function applySnapshot(snapshot) {
+  storageFailed = false;
+  $("storage-warning").hidden = true;
+  const local = new Map(gallery.map((item) => [item.id, item]));
+  // Keep unacknowledged submissions and transient errors. Reuse live objects
+  // so a cross-tab sync never interrupts an active poll or a playing clip.
+  const transient = gallery.filter((g) => g.status === "error" || (g.status === "pending" && !g.requestId));
+  const incoming = snapshot.gallery.map((row) => {
+    const item = local.get(row.id);
+    if (item?.status === "done" && item.url === row.url) return item;
+    if (row.status === "pending" && item?.requestId === row.requestId && ["pending", "stalled"].includes(item.status)) {
+      if (row.cancelling && !item.cancelling) {
+        item.cancelling = true;
+        item.message = "Cancellation requested — checking for a result…";
+      }
+      return item;
     }
+    return row;
+  });
+  gallery = [...transient.filter((item) => !incoming.some((row) => row.id === item.id)), ...incoming];
+  if (JSON.stringify(story) !== JSON.stringify(snapshot.story)) {
+    story = snapshot.story;
+    requestStoryRender();
   }
-  if (!writeStore(STORE.gallery, rows.slice(0, GALLERY_LIMIT))) {
-    toast("Couldn't save the gallery — this browser's storage is full or unavailable.");
+  renderGallery();
+  syncMedia();
+  if (configLoaded) resumeSavedJobs();
+}
+
+function resumeSavedJobs() {
+  for (const item of gallery) {
+    if (item.status === "pending" && item.requestId) trackJob(item, { immediate: true });
   }
 }
 
-function saveStory() {
-  writeStore(STORE.story, story);
+async function initProject() {
+  const cleanList = (rows, clean) => Array.isArray(rows) ? rows.map(clean).filter(Boolean) : [];
+  const sanitize = {
+    gallery: (rows) => cleanList(rows, cleanGalleryItem),
+    story: (rows) => cleanList(rows, cleanShot),
+  };
+  gallery = sanitize.gallery(readArray(STORE.gallery));
+  story = sanitize.story(readArray(STORE.story));
+  project = createProjectStore({
+    limit: GALLERY_LIMIT, sanitize,
+    legacy: { gallery: gallery.map(savedCard), story: structuredClone(story) },
+    onChange: applySnapshot,
+    onMigration() {
+      // The import transaction has committed. Never remove the old copy early.
+      try {
+        localStorage.removeItem(STORE.gallery);
+        localStorage.removeItem(STORE.story);
+      } catch {}
+    },
+    onFailure() {
+      storageFailed = true;
+      $("storage-warning").hidden = false;
+      syncMedia();
+    },
+  });
+  await project.sync();
+  renderGallery();
+  renderStory();
+  initialized = true;
+  document.querySelector(".layout").inert = false;
+  refreshControls();
+  if (configLoaded) resumeSavedJobs();
 }
 
 // ---------- API key & access ----------
@@ -375,6 +445,7 @@ const HTTP_MESSAGES = {
 };
 
 async function api(path, { method = "POST", body, withKey = true } = {}) {
+  if (!secureContextReady) throw new ApiError("Open CineFable over HTTPS or localhost.");
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const key = withKey ? storedKey() : "";
@@ -388,6 +459,8 @@ async function api(path, { method = "POST", body, withKey = true } = {}) {
       body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(path === "/api/config" ? 10000 : 75000),
     });
   } catch {
     throw new ApiError("Couldn't reach the server. Check your connection.", { retryable: true });
@@ -400,6 +473,11 @@ async function api(path, { method = "POST", body, withKey = true } = {}) {
   } catch {}
 
   if (!resp.ok) {
+    if (resp.status === 401 && data?.code === "password_required") {
+      server.authed = false;
+      updateKeyUi();
+      openKeySettings();
+    }
     const message =
       (data && typeof data.error === "string" && data.error) ||
       HTTP_MESSAGES[resp.status] ||
@@ -438,9 +516,58 @@ for (const id of ["img-prompt", "vid-prompt"]) {
   $(id).addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      e.target.form.requestSubmit();
+      if (!e.repeat && !busy(id.slice(0, 3))) e.target.form.requestSubmit();
     }
   });
+}
+
+// The button and keyboard shortcut share the same gate. A request releases
+// its gate when the queue acknowledges it, not when generation finishes.
+const sending = new Set();
+const preparing = new Set();
+let refRevision = 0;
+let sourceRevision = 0;
+let frameBlob = null;
+let frameError = "";
+
+// There is no ID to resume with until the queue acknowledges a submission.
+window.addEventListener("beforeunload", (event) => {
+  if (!sending.size) return;
+  event.preventDefault();
+  event.returnValue = true;
+});
+
+function busy(kind) {
+  return !initialized || sending.has(kind) || preparing.has(kind) ||
+    (kind === "img" && !$("img-accept").hidden);
+}
+
+function refreshControls() {
+  for (const kind of ["img", "vid"]) {
+    const button = $(kind + "-generate");
+    button.disabled = busy(kind);
+    button.textContent = preparing.has(kind) ? "Preparing images…" : sending.has(kind) ? "Sending…"
+      : kind === "img" ? "Generate Image" : "Generate Video";
+  }
+  $("img-ref-pick").disabled = preparing.has("img");
+  $("vid-source-pick").disabled = preparing.has("vid");
+}
+
+function setPreparing(kind, active) {
+  if (active) preparing.add(kind);
+  else preparing.delete(kind);
+  refreshControls();
+}
+
+// Published fal list prices, in US cents. The actual bill is set by fal.
+function updateEstimates() {
+  const count = Number($("img-num").value);
+  const seconds = Number($("vid-duration").value);
+  const image = $("img-resolution").value === "4K" ? 30 : 15;
+  const video = $("vid-resolution").value === "1080p" ? 28 : 14;
+  const usd = (cents) => "$" + (cents / 100).toFixed(2);
+  $("img-cost").textContent = `Est. ${usd(count * image)} USD · ${count} × ${usd(image)} per image`;
+  $("vid-cost").textContent = `Est. ${usd(seconds * video)} USD · ${seconds}s × ${usd(video)}/s`;
 }
 
 // ---------- uploads ----------
@@ -474,6 +601,10 @@ async function prepareUpload(file) {
     throw new Error(`${file.name}: not a supported image type.`);
   }
   if (UPLOAD.passthroughTypes.has(file.type) && file.size <= UPLOAD.passthroughBytes) {
+    // Verify the image before promising the user it will be part of the edit.
+    const bitmap = await createImageBitmap(file).catch(() => null);
+    if (!bitmap) throw new Error("Couldn’t decode this image. Choose a valid PNG, JPEG or WebP.");
+    bitmap.close();
     return readAsDataUri(file);
   }
   let bitmap;
@@ -515,7 +646,7 @@ function renderRefs() {
       h(
         "div",
         { class: "ref-thumb" },
-        h("img", { src: uri, alt: `Reference ${i + 1}` }),
+        mediaElement("img", uri, { alt: `Reference ${i + 1}` }),
         iconButton("×", `Remove reference ${i + 1}`, () => {
           refImages.splice(i, 1);
           renderRefs();
@@ -526,30 +657,124 @@ function renderRefs() {
 }
 
 $("img-ref-pick").addEventListener("click", () => $("img-ref-input").click());
-$("img-ref-input").addEventListener("change", async (e) => {
+$("img-accept").addEventListener("click", () => {
+  $("img-accept").hidden = true;
   formError("img", "");
+  refreshControls();
+});
+
+$("img-ref-input").addEventListener("change", async (e) => {
   const files = [...e.target.files];
   e.target.value = "";
-  for (const file of files) {
-    try {
-      if (!addRef(await prepareUpload(file))) break;
-    } catch (err) {
-      formError("img", err.message);
+  if (!files.length) return;
+  const revision = ++refRevision;
+  setPreparing("img", true);
+  formError("img", "");
+  const failures = [];
+  try {
+    for (const file of files) {
+      try {
+        const uri = await prepareUpload(file);
+        if (revision !== refRevision) return;
+        if (!addRef(uri)) {
+          failures.push(`Only ${MAX_REFS} references are allowed.`);
+          break;
+        }
+      } catch (err) {
+        if (revision !== refRevision) return;
+        failures.push(err.message);
+      }
     }
+    $("img-accept").hidden = !failures.length;
+    if (failures.length) formError("img", failures.join(" "));
+  } finally {
+    if (revision === refRevision) setPreparing("img", false);
   }
 });
 
 // ---------- video source image ----------
 
 function setVideoSource(uri, shotId = null) {
+  const revision = ++sourceRevision;
+  frameError = "";
+  frameBlob = null;
+  formError("vid", "");
+  $("vid-crop").hidden = true;
   videoSource = uri && isImageRef(uri) ? uri : null;
   videoShotId = videoSource ? shotId : null;
   $("vid-source-pick").hidden = !!videoSource;
   $("vid-source-filled").hidden = !videoSource;
-  if (videoSource) $("vid-source-img").src = videoSource;
-  else $("vid-source-img").removeAttribute("src");
   updateShotNote();
+  const preview = $("vid-source-img");
+  releaseMedia(preview);
+  if (!videoSource) {
+    setPreparing("vid", false);
+    return;
+  }
+  setPreparing("vid", true);
+  bindMedia(preview, videoSource, "image");
+  validateFrame(videoSource, revision);
 }
+
+async function validateFrame(source, revision) {
+  let bitmap;
+  try {
+    // Use the final encoded file, including after downscaling and cropping.
+    const blob = isRemoteUrl(source) ? await CineBackup.read(source, "image") : imageDataBlob(source);
+    if (revision !== sourceRevision) return;
+    if (!["image/png", "image/jpeg", "image/bmp", "image/webp"].includes(blob.type)) {
+      throw new Error("Use a PNG, JPEG, BMP or WebP first frame.");
+    }
+    bitmap = await createImageBitmap(blob);
+    if (revision !== sourceRevision) return;
+    const { width, height } = bitmap;
+    if (Math.min(width, height) < 300) throw new Error("The first frame must be at least 300 px on each side.");
+    frameBlob = blob;
+    if (width > 2.5 * height || height > 2.5 * width) {
+      $("vid-crop").hidden = false;
+      throw new Error("This first frame is too wide or tall. Center crop it or choose another image.");
+    }
+    if (blob.size > 10_000_000) throw new Error("The first frame exceeds 10 MB. Upload a smaller copy.");
+  } catch (err) {
+    if (revision !== sourceRevision) return;
+    frameError = isRemoteUrl(source) && !bitmap
+      ? "Couldn’t verify the remote frame. Download the image and upload a local copy."
+      : err.message || "Could not verify the first frame. Choose another image.";
+    formError("vid", frameError);
+  } finally {
+    bitmap?.close();
+    if (revision === sourceRevision) setPreparing("vid", false);
+  }
+}
+
+function imageDataBlob(uri) {
+  const [prefix, encoded] = uri.split(",");
+  const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+  return new Blob([bytes], { type: prefix.slice(5, -7) });
+}
+
+$("vid-crop").addEventListener("click", async () => {
+  if (!frameBlob || busy("vid")) return;
+  const revision = sourceRevision;
+  setPreparing("vid", true);
+  let bitmap;
+  let cropped;
+  try {
+    bitmap = await createImageBitmap(frameBlob);
+    const w = Math.min(bitmap.width, Math.floor(bitmap.height * 2.5));
+    const h = Math.min(bitmap.height, Math.floor(bitmap.width * 2.5));
+    cropped = await createImageBitmap(bitmap, Math.floor((bitmap.width - w) / 2), Math.floor((bitmap.height - h) / 2), w, h);
+    const blob = await drawToJpeg(cropped, Math.min(1, 2048 / Math.max(w, h)), 0.9);
+    const uri = await prepareUpload(blob);
+    if (revision === sourceRevision) setVideoSource(uri, videoShotId);
+  } catch {
+    if (revision === sourceRevision) formError("vid", "Couldn't crop this frame. Choose another image.");
+  } finally {
+    bitmap?.close();
+    cropped?.close();
+    if (revision === sourceRevision) setPreparing("vid", false);
+  }
+});
 
 // Tells the user when the next video will land on a story shot.
 function updateShotNote() {
@@ -566,10 +791,15 @@ $("vid-source-input").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   e.target.value = "";
   if (!file) return;
+  const revision = ++sourceRevision;
+  setPreparing("vid", true);
   try {
-    setVideoSource(await prepareUpload(file));
+    const uri = await prepareUpload(file);
+    if (revision === sourceRevision) setVideoSource(uri);
   } catch (err) {
-    formError("vid", err.message);
+    if (revision === sourceRevision) formError("vid", err.message);
+  } finally {
+    if (revision === sourceRevision) setPreparing("vid", false);
   }
 });
 
@@ -577,6 +807,11 @@ $("vid-source-input").addEventListener("change", async (e) => {
 for (let s = 3; s <= 15; s++) {
   $("vid-duration").append(h("option", { value: String(s), text: `${s}s`, selected: s === 5 }));
 }
+
+for (const id of ["img-num", "img-resolution", "vid-duration", "vid-resolution"]) {
+  $(id).addEventListener("change", updateEstimates);
+}
+updateEstimates();
 
 // ---------- gallery ----------
 
@@ -599,7 +834,7 @@ function aspectFromRatio(ratio) {
 
 // A card is rebuilt only when this changes; message updates patch the text in place.
 function cardSignature(item) {
-  return `${item.status}|${item.url || ""}|${item.requestId ? "r" : ""}`;
+  return `${item.status}|${item.url || ""}|${item.requestId ? "r" : ""}|${!!item.cancelling}`;
 }
 
 // Brings the grid in line with the gallery while leaving unchanged cards alone.
@@ -687,12 +922,12 @@ function buildCard(item) {
     placeholder.style.aspectRatio = item.aspect || "16 / 9";
     card.append(placeholder);
   } else if (item.kind === "video") {
-    const video = h("video", { src: item.url, controls: true, loop: true, playsInline: true, preload: "metadata" });
+    const video = mediaElement("video", item.url, { controls: true, loop: true, playsInline: true, preload: "metadata" });
     if (item.width && item.height) video.style.aspectRatio = `${item.width} / ${item.height}`;
     video.addEventListener("error", () => markMissing(card, video));
     card.append(video);
   } else {
-    const img = h("img", { src: item.url, alt: item.prompt || "Generated image", loading: "lazy", decoding: "async" });
+    const img = mediaElement("img", item.url, { alt: item.prompt || "Generated image", loading: "lazy", decoding: "async" });
     if (item.width && item.height) {
       img.width = item.width;
       img.height = item.height;
@@ -718,6 +953,8 @@ function buildCard(item) {
         }, "needs-file"),
         iconButton("🎬", "Add to the story", () => addShot(item), "needs-file")
       );
+    } else {
+      actions.append(iconButton("Attach", "Attach to shot", () => chooseShot(item), "needs-file"));
     }
     actions.append(
       iconButton("↺", "Reuse these settings", () => reuseSettings(item)),
@@ -726,7 +963,7 @@ function buildCard(item) {
     );
   } else if (item.status === "pending") {
     // Nothing to cancel until fal has accepted the job and given it an id.
-    if (item.requestId) actions.append(h("button", { type: "button", text: "Cancel", on: { click: () => cancelJob(item) } }));
+    if (item.requestId && !item.cancelling) actions.append(h("button", { type: "button", text: "Cancel", on: { click: () => cancelJob(item) } }));
   } else {
     if (item.status === "stalled") {
       actions.append(h("button", { type: "button", text: "Retry", on: { click: () => resumeJob(item) } }));
@@ -756,7 +993,7 @@ function updateStoryBadges() {
 
 function removeItem(item) {
   gallery = gallery.filter((g) => g !== item);
-  saveGallery();
+  if (item.requestId || item.url) project.save({ remove: [item.id] });
   renderGallery();
 }
 
@@ -765,8 +1002,9 @@ $("clear-gallery").addEventListener("click", () => {
   const removable = (g) => g.kind === galleryView && (g.status === "done" || g.status === "error");
   const count = gallery.filter(removable).length;
   if (count && confirm(`Remove ${count} ${galleryView === "image" ? "image" : "video"}${count > 1 ? "s" : ""} from the gallery?`)) {
+    const remove = gallery.filter(removable).map((g) => g.id);
     gallery = gallery.filter((g) => !removable(g));
-    saveGallery();
+    project.save({ remove });
     renderGallery();
   }
 });
@@ -786,6 +1024,10 @@ function reuseSettings(item) {
     if (params.num_images) setSelect("img-num", params.num_images);
     if (params.output_format) setSelect("img-format", params.output_format);
     setSeedField("img-seed", params.seed);
+    refRevision++;
+    $("img-accept").hidden = !params.refsOmitted;
+    setPreparing("img", false);
+    formError("img", params.refsOmitted ? "Re-add the missing uploads or confirm the references shown." : "");
     refImages = [...(params.refs || [])];
     renderRefs();
     if (params.refsOmitted) {
@@ -798,76 +1040,202 @@ function reuseSettings(item) {
     if (params.resolution) setSelect("vid-resolution", params.resolution);
     if (params.duration) setSelect("vid-duration", params.duration);
     setSeedField("vid-seed", params.seed);
-    if (item.sourceUrl) setVideoSource(item.sourceUrl);
-    else toast("The first frame for this video was an upload and wasn't saved — add it again.");
+    setVideoSource(item.sourceUrl);
+    if (!item.sourceUrl) formError("vid", "The first frame was an upload. Add it again before generating.");
     $("vid-prompt").focus();
   }
+  updateEstimates();
 }
 
-const FILE_EXTENSIONS = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/webp": "webp",
-  "video/mp4": "mp4",
-  "video/webm": "webm",
-  "video/quicktime": "mov",
-};
+// ---------- local media and exports ----------
 
-function downloadName(item, mimeType) {
-  const fromUrl = /\.([a-z0-9]{2,5})$/i.exec(new URL(item.url).pathname)?.[1]?.toLowerCase();
-  const ext = FILE_EXTENSIONS[mimeType] || fromUrl || (item.kind === "video" ? "mp4" : "png");
-  const stamp = new Date(item.ts || Date.now()).toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
-  return `cinefable-${item.kind}-${stamp}.${ext}`;
+const boundMedia = new Map();
+function releaseMedia(element) {
+  const bound = boundMedia.get(element);
+  if (bound?.objectUrl) URL.revokeObjectURL(bound.objectUrl);
+  boundMedia.delete(element);
+  element.removeAttribute("src");
 }
 
-// Saves the file to the downloads folder. Resolves false if it couldn't be read.
-async function saveFile(item) {
-  try {
-    const resp = await fetch(item.url, { credentials: "omit", referrerPolicy: "no-referrer" });
-    if (!resp.ok) return false;
-    const blob = await resp.blob();
-    const href = URL.createObjectURL(blob);
-    const link = h("a", { href, download: downloadName(item, blob.type) });
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(href), 60_000);
-    return true;
-  } catch {
-    return false;
+function mediaElement(tag, url, attributes) {
+  const element = h(tag, attributes);
+  bindMedia(element, url, tag === "video" ? "video" : "image");
+  return element;
+}
+
+async function bindMedia(element, url, kind) {
+  releaseMedia(element);
+  const binding = {};
+  boundMedia.set(element, binding);
+  let src = url;
+  if (isRemoteUrl(url)) {
+    const local = await CineBackup.cached(url, kind);
+    if (boundMedia.get(element) !== binding) return false;
+    if (local) src = binding.objectUrl = URL.createObjectURL(local);
+  }
+  element.src = src;
+  return true;
+}
+
+// Release the Blob URLs of removed cards and shots without touching moved nodes.
+new MutationObserver((records) => {
+  if (!records.some((r) => r.removedNodes.length)) return;
+  for (const element of boundMedia.keys()) {
+    if (!element.isConnected) releaseMedia(element);
+  }
+}).observe(document.querySelector(".layout"), { childList: true, subtree: true });
+
+let wantedMedia = new Map();
+const backups = new Map();
+const copyErrors = new Map();
+let copying = 0;
+let pruneTimer;
+
+function backupStatus() {
+  const count = [...backups.values()].filter((s) => s === "done").length;
+  const failed = [...backups.values()].filter((s) => s === "failed").length;
+  const total = wantedMedia.size;
+  const label = $("backup-status");
+  label.textContent = !total ? "Automatic local backup on" :
+    failed ? `${count} of ${total} backed up · ${failed} unavailable` :
+    count === total ? `${total} file${total === 1 ? "" : "s"} backed up in this browser` :
+    `Backing up locally · ${count} of ${total}`;
+  if (failed) label.textContent += " · " + (copyErrors.values().next().value || "Check storage and retry.");
+  label.classList.toggle("warning", failed > 0);
+  $("backup-retry").hidden = !failed && !storageFailed;
+  $("export-project").disabled = exporting || (!gallery.length && !story.length);
+}
+
+function runCopies() {
+  for (const [url, kind] of wantedMedia) {
+    if (copying >= 2) break;
+    if (backups.has(url)) continue;
+    copying++;
+    backups.set(url, "loading");
+    CineBackup.ensure(url, kind).then(() => {
+      if (wantedMedia.has(url)) backups.set(url, "done");
+    }, (error) => {
+      if (wantedMedia.has(url)) {
+        backups.set(url, "failed");
+        const reason = /storage|store a local copy|128 MiB/.test(error.message)
+          ? error.message : "Check the connection or file availability.";
+        copyErrors.set(url, reason);
+      }
+    }).finally(() => {
+      copying--;
+      runCopies();
+    });
+  }
+  backupStatus();
+  if (!copying && !storageFailed) {
+    clearTimeout(pruneTimer);
+    pruneTimer = setTimeout(pruneMedia, 2000);
   }
 }
 
-// If the CDN won't let the page read the file, open it in a new tab instead.
+// A tab left open in the background may not have seen other tabs' updates.
+// Only collect unused files after checking the committed project again.
+async function pruneMedia() {
+  if (storageFailed || copying) return;
+  try {
+    const current = await project.current();
+    if (!current || storageFailed || copying) return;
+    const keep = mediaReferences(current.gallery, current.story);
+    await CineBackup.prune([...keep.keys(), ...wantedMedia.keys()]);
+  } catch {
+    // Keep the files if the current project cannot be read.
+  }
+}
+
+function mediaReferences(gallery, story) {
+  const next = new Map();
+  const add = (url, kind = "image") => { if (isRemoteUrl(url)) next.set(url, kind); };
+  for (const item of gallery) {
+    if (item.status === "done") add(item.url, item.kind);
+    add(item.sourceUrl);
+    item.params?.refs?.forEach((url) => add(url));
+  }
+  for (const shot of story) {
+    add(shot.url);
+    add(shot.videoUrl, "video");
+  }
+  return next;
+}
+
+function syncMedia() {
+  const next = mediaReferences(gallery, story);
+  for (const url of backups.keys()) {
+    if (!next.has(url)) {
+      backups.delete(url);
+      copyErrors.delete(url);
+    }
+  }
+  wantedMedia = next;
+  runCopies();
+}
+
+$("backup-retry").addEventListener("click", async () => {
+  copyErrors.clear();
+  for (const [url, state] of backups) if (state === "failed") backups.delete(url);
+  if (storageFailed) await project.retry();
+  for (const entry of cardEls.values()) {
+    if (entry.el.classList.contains("missing")) entry.signature = "";
+  }
+  renderGallery();
+  syncMedia();
+});
+window.addEventListener("online", () => {
+  if (initialized && !$("backup-retry").hidden) $("backup-retry").click();
+});
+
 async function downloadItem(item, button) {
   button.disabled = true;
-  if (!(await saveFile(item))) window.open(item.url, "_blank", "noopener,noreferrer");
-  button.disabled = false;
+  try {
+    const blob = await CineBackup.read(item.url, item.kind);
+    CineBackup.download(blob, CineBackup.filename(item, blob.type));
+    toast("Download requested. Check your browser’s downloads.");
+  } catch {
+    toast("Couldn’t download this file. Check your connection or try saving it directly.");
+    const url = new URL(item.url);
+    if (!url.port && (url.hostname === "fal.media" || url.hostname.endsWith(".fal.media"))) {
+      $("toast").append(" ", h("a", {
+        href: item.url, target: "_blank", rel: "noopener noreferrer", text: "Open original",
+      }));
+    }
+  } finally {
+    button.disabled = false;
+  }
 }
 
-// The gallery only links to fal's copies, which fal can delete. This saves
-// everything in the current view to disk in one go.
-$("download-all").addEventListener("click", async (e) => {
-  const button = e.currentTarget;
-  const items = gallery.filter((g) => g.kind === galleryView && g.status === "done");
-  if (!items.length) return;
+let exporting = false;
+async function exportZip(projectMode) {
+  if (exporting) return;
+  const selected = gallery.filter((item) => item.status === "done" && (projectMode || item.kind === galleryView));
+  const button = $(projectMode ? "export-project" : "download-all");
   const label = button.textContent;
-  button.disabled = true;
-  let saved = 0;
-  for (const [i, item] of items.entries()) {
-    button.textContent = `Saving ${i + 1}/${items.length}…`;
-    if (await saveFile(item)) saved += 1;
-    await sleep(300); // browsers drop downloads that are fired too close together
+  exporting = true;
+  $("download-all").disabled = true;
+  backupStatus();
+  try {
+    const result = await CineBackup.archive({
+      gallery: selected.map(savedCard), story: structuredClone(story), project: projectMode,
+      onProgress: (n, total) => { button.textContent = `Packing ${n}/${total}…`; },
+    });
+    const name = projectMode ? "project" : selected[0]?.kind || "media";
+    CineBackup.download(result.blob, `cinefable-${name}-${Date.now()}.zip`);
+    const missing = result.missing ? ` ${result.missing} omitted${result.limited ? " (size limit reached)" : " (unavailable)"}.` : "";
+    toast(`ZIP download requested with ${result.included} of ${result.total} files.${missing} Check your browser’s downloads.`);
+  } catch (error) {
+    toast(error.message || "Couldn’t create the ZIP. Try downloading individual files.");
+  } finally {
+    button.textContent = label;
+    exporting = false;
+    $("download-all").disabled = false;
+    backupStatus();
   }
-  button.textContent = label;
-  button.disabled = false;
-  const missed = items.length - saved;
-  toast(
-    missed
-      ? `Saved ${saved} of ${items.length}. ${missed} could not be downloaded — the file may be gone, or open it with ⬇ instead.`
-      : `Saved ${saved} file${saved > 1 ? "s" : ""} to your downloads folder.`
-  );
-});
+}
+$("download-all").addEventListener("click", () => exportZip(false));
+$("export-project").addEventListener("click", () => exportZip(true));
 
 // ---------- jobs ----------
 
@@ -889,7 +1257,7 @@ function megabytes(bytes) {
 // are shown in the form, since there is nothing to keep a card for.
 async function startJob({ kind, endpoint, input, prompt, aspect, params, sourceUrl = null, shotId = null }) {
   const errorKey = kind === "image" ? "img" : "vid";
-  const button = $(`${errorKey}-generate`);
+  if (busy(errorKey)) return;
   formError(errorKey, "");
 
   const payload = JSON.stringify({ endpoint, input });
@@ -917,21 +1285,26 @@ async function startJob({ kind, endpoint, input, prompt, aspect, params, sourceU
   };
   gallery.unshift(item);
   setGalleryView(kind); // jump to the view where the new card appears
-  button.disabled = true;
+  sending.add(errorKey);
+  refreshControls();
   try {
     const requestId = cleanId((await api("/api/submit", { body: payload })).requestId);
     if (!requestId) throw new ApiError("The server sent an unexpected response.");
     item.requestId = requestId;
     item.message = runningMessage(item);
-    saveGallery();
+    project.save({ add: savedCard(item) });
     renderGallery();
     trackJob(item);
   } catch (err) {
     removeItem(item);
-    formError(errorKey, err.message);
+    const uncertain = !err.status || err.status >= 500 || err.retryable && err.status === 200;
+    formError(errorKey, uncertain && err.code !== "server_key_rejected"
+      ? err.message + " Check fal’s request history before submitting again to avoid a duplicate charge."
+      : err.message);
     if (needsCredentials(err)) openKeySettings();
   } finally {
-    button.disabled = false;
+    sending.delete(errorKey);
+    refreshControls();
   }
 }
 
@@ -939,7 +1312,7 @@ async function startJob({ kind, endpoint, input, prompt, aspect, params, sourceU
 // contact stays lost the card is parked ("stalled") with a Retry button rather
 // than marked failed, because the job itself is still running at fal.
 async function trackJob(item, { immediate = false } = {}) {
-  if (activePolls.has(item.id)) return;
+  if (!item.requestId || activePolls.has(item.id)) return;
   activePolls.add(item.id);
   const { intervalMs, timeoutMs } = POLL[item.kind];
   const startedAt = Date.now();
@@ -960,7 +1333,7 @@ async function trackJob(item, { immediate = false } = {}) {
           openKeySettings();
           return stallJob(item, err.message);
         }
-        if (!err.retryable) return failJob(item, err.message);
+        if (!err.retryable) return stallJob(item, err.message);
         failures += 1;
         if (failures > MAX_POLL_FAILURES) {
           return stallJob(item, `${err.message} The job may still be running — retry to check on it.`);
@@ -972,6 +1345,8 @@ async function trackJob(item, { immediate = false } = {}) {
       if (!isLive(item)) return;
       failures = 0;
 
+      if (data.status === "CANCELLED") return removeItem(item);
+      if (data.status === "UNAVAILABLE") return stallJob(item, data.error || "Check the original account and retry.");
       if (data.status === "COMPLETED") return finishJob(item, data.result || {});
       if (data.status === "FAILED") {
         return failJob(item, typeof data.error === "string" && data.error ? data.error : "Generation failed.");
@@ -979,7 +1354,9 @@ async function trackJob(item, { immediate = false } = {}) {
       if (Date.now() - startedAt > timeoutMs) {
         return stallJob(item, `Still not finished after ${Math.round(timeoutMs / 60_000)} minutes. Retry to keep waiting.`);
       }
-      if (data.status === "IN_QUEUE") {
+      if (item.cancelling) {
+        setMessage(item, "Cancellation requested — checking for a result…");
+      } else if (data.status === "IN_QUEUE") {
         setMessage(item, Number.isInteger(data.queuePosition) ? `In queue (position ${data.queuePosition})…` : "In queue…");
       } else {
         setMessage(item, runningMessage(item));
@@ -991,13 +1368,15 @@ async function trackJob(item, { immediate = false } = {}) {
 }
 
 function finishJob(item, result) {
+  let results;
+  let attached = false;
   if (item.kind === "image") {
     const images = (Array.isArray(result.images) ? result.images : []).filter((img) => isRemoteUrl(img?.url));
-    if (!images.length) return failJob(item, "No images were returned.");
+    if (!images.length) return stallJob(item, "No images were returned. Retry to check this request.");
     // Replace the pending card with one card per generated image.
     const now = Date.now();
-    const cards = images.map((img) => ({
-      id: crypto.randomUUID(),
+    const cards = images.map((img, i) => ({
+      id: i === 0 ? item.id : crypto.randomUUID(),
       kind: "image",
       status: "done",
       url: img.url,
@@ -1009,9 +1388,10 @@ function finishJob(item, result) {
       sourceUrl: null,
     }));
     gallery.splice(gallery.indexOf(item), 1, ...cards);
+    results = cards;
   } else {
     const video = result.video;
-    if (!isRemoteUrl(video?.url)) return failJob(item, "No video was returned.");
+    if (!isRemoteUrl(video?.url)) return stallJob(item, "No video was returned. Retry to check this request.");
     Object.assign(item, {
       status: "done",
       url: video.url,
@@ -1022,16 +1402,20 @@ function finishJob(item, result) {
     });
     // Record the seed fal actually used so "reuse settings" reproduces the clip.
     if (Number.isInteger(result.seed)) item.params = { ...item.params, seed: result.seed };
-    attachVideoToStory(item);
+    results = [item];
+    attached = attachVideoToStory(item);
   }
-  saveGallery();
+  // Store the result and any shot update together in one transaction.
+  project.save({ finish: item.id, results: results.map(savedCard) }, attached ? story : null);
+  if (attached) requestStoryRender();
+  if (storageFailed) syncMedia();
   renderGallery();
 }
 
 function failJob(item, message) {
   item.status = "error";
   item.message = `⚠ ${message}`;
-  saveGallery();
+  project.save({ remove: [item.id] });
   renderGallery();
 }
 
@@ -1054,24 +1438,35 @@ function resumeStalledJobs() {
 }
 
 async function cancelJob(item) {
-  if (!isLive(item) || !item.requestId) return;
-  setMessage(item, "Cancelling…");
+  if (!isLive(item) || !item.requestId || item.cancelling) return;
+  item.cancelling = true;
+  item.message = "Cancelling…";
+  renderGallery();
   let outcome;
   try {
     outcome = (await api("/api/cancel", { body: { endpoint: item.endpoint, requestId: item.requestId } })).status;
   } catch (err) {
-    if (isLive(item)) setMessage(item, runningMessage(item));
+    item.cancelling = false;
+    if (isLive(item)) {
+      item.message = runningMessage(item);
+      renderGallery();
+    }
     return toast(`Couldn't cancel: ${err.message}`);
   }
-  if (outcome === "ALREADY_COMPLETED") {
-    // Too late to cancel; the poll loop will pick up the finished result.
-    return toast("That job had already finished, so it was not cancelled.");
-  }
-  if (!isLive(item)) return; // it finished while the cancel was in flight; keep the result
-  removeItem(item);
+  if (!isLive(item)) return;
+  if (outcome === "CANCELLED") return removeItem(item);
   if (outcome === "CANCELLATION_REQUESTED") {
-    toast("The job was already running. fal.ai was asked to stop it, but it may still finish and be billed.");
+    setMessage(item, "Cancellation requested — checking for a result…");
+    project.save({ pending: savedCard(item) });
+    return toast("The job may still finish and be billed. We’ll keep checking.");
   }
+  item.cancelling = false;
+  if (outcome === "ALREADY_COMPLETED") {
+    item.message = "Already finished — retrieving result…";
+    renderGallery();
+    return;
+  }
+  stallJob(item, "Couldn’t confirm cancellation. Check the original account and retry.");
 }
 
 function parseSeed(id) {
@@ -1085,6 +1480,7 @@ function parseSeed(id) {
 // ----- Mode 1: image generation -----
 $("form-image").addEventListener("submit", (e) => {
   e.preventDefault();
+  if (busy("img")) return;
   const prompt = $("img-prompt").value.trim();
   if (prompt.length < 3) return formError("img", "Enter a prompt first (at least 3 characters).");
   const { seed, error } = parseSeed("img-seed");
@@ -1128,7 +1524,9 @@ $("form-image").addEventListener("submit", (e) => {
 // ----- Mode 2: image-to-video -----
 $("form-video").addEventListener("submit", (e) => {
   e.preventDefault();
+  if (busy("vid")) return;
   if (!videoSource) return formError("vid", "Add a first-frame image first.");
+  if (frameError || !frameBlob) return formError("vid", frameError || "Choose a valid first frame.");
   const { seed, error } = parseSeed("vid-seed");
   if (error) return formError("vid", error);
 
@@ -1166,7 +1564,11 @@ const SHOT_MIME = "application/x-cinefable-shot"; // a story shot being reordere
 function dragPayload(e, mime) {
   try {
     const data = JSON.parse(e.dataTransfer.getData(mime));
-    return isRemoteUrl(data?.url) ? { url: data.url, prompt: cleanText(data.prompt) } : null;
+    if (!isRemoteUrl(data?.url)) return null;
+    const kind = mime === VIDEO_MIME ? "video" : "image";
+    const card = gallery.find((item) => item.status === "done" && item.kind === kind && item.url === data.url);
+    const source = card || (kind === "image" && story.find((shot) => shot.url === data.url));
+    return source ? { url: source.url, prompt: source.prompt } : null;
   } catch {
     return null;
   }
@@ -1198,6 +1600,43 @@ makeImageDropzone($("vid-source"), (image) => setVideoSource(image.url)); // -> 
 // ---------- story panel ----------
 
 const strip = $("story-strip");
+let attachment = null;
+function chooseShot(item) {
+  if (!story.length) return toast("Add an image to the story first.");
+  attachment = { url: item.url, shots: story.map((s) => s.id) };
+  $("attach-shot").replaceChildren(...story.map((shot, i) =>
+    h("option", { value: String(i), text: `${i + 1}. ${shot.prompt.slice(0, 80) || "Untitled shot"}` })
+  ));
+  const suggested = story.findIndex((shot) => shot.url === item.sourceUrl);
+  $("attach-shot").selectedIndex = Math.max(0, suggested);
+  updateAttachNote();
+  $("attach-dialog").showModal();
+}
+
+function selectedShot() {
+  const id = attachment?.shots[$("attach-shot").selectedIndex];
+  return story.find((shot) => shot.id === id);
+}
+
+function updateAttachNote() {
+  const shot = selectedShot();
+  $("attach-note").textContent = shot?.videoUrl ? "This replaces the clip on this shot. The original stays in the gallery." :
+    "The video will play in place of this still image.";
+}
+$("attach-shot").addEventListener("change", updateAttachNote);
+$("attach-dismiss").addEventListener("click", () => $("attach-dialog").close());
+$("attach-dialog").addEventListener("close", () => { attachment = null; });
+$("attach-confirm").addEventListener("click", () => {
+  const shot = selectedShot();
+  if (shot) {
+    shot.videoUrl = attachment.url;
+    storyChanged();
+    toast(`Video attached to shot ${story.indexOf(shot) + 1}.`);
+  } else {
+    toast("The shot was removed. Choose another shot.");
+  }
+  $("attach-dialog").close();
+});
 let dragShotIndex = null;
 let pendingStoryRender = false; // re-render deferred until dragend (see requestStoryRender)
 
@@ -1230,11 +1669,12 @@ function attachVideoToStory(video) {
       changed = true;
     }
   }
-  if (changed) storyChanged();
+  return changed;
 }
 
 function storyChanged() {
-  saveStory();
+  project.save({}, story);
+  if (storageFailed) syncMedia();
   requestStoryRender();
 }
 
@@ -1272,7 +1712,7 @@ function buildShot(shot, i) {
   const el = h(
     "div",
     { class: "shot", draggable: true, title: shot.prompt },
-    h("img", { src: shot.url, alt: `Shot ${n}`, loading: "lazy" }),
+    mediaElement("img", shot.url, { alt: `Shot ${n}`, loading: "lazy" }),
     h("span", { class: "shot-number", text: String(n) }),
     iconButton("×", `Remove shot ${n}`, () => {
       story.splice(i, 1);
@@ -1425,8 +1865,8 @@ $("story-clear").addEventListener("click", () => {
 const playerDialog = $("player");
 const playerVideo = $("player-video");
 const playerImage = $("player-image");
-const player = { index: 0, ended: false, paused: false, timer: null, stillLeft: 0, stillStarted: 0 };
-const preloader = h("video", { preload: "auto", muted: true }); // warms up the next shot's video
+const player = { index: 0, ended: false, paused: false, timer: null, stillLeft: 0, stillStarted: 0,
+  stillReady: false, sequence: 0, shots: [] };
 
 function updatePlayerToggle() {
   const [icon, label] = player.ended ? ["↺", "Replay"] : player.paused ? ["▶", "Play"] : ["⏸", "Pause"];
@@ -1439,55 +1879,71 @@ function updatePlayerToggle() {
 function stopPlayerVideo() {
   playerVideo.pause();
   playerVideo.hidden = true;
-  playerVideo.removeAttribute("src");
+  releaseMedia(playerVideo);
   playerVideo.removeAttribute("poster");
   playerVideo.load();
 }
 
 function startStillTimer() {
+  if (!player.stillReady || player.paused || player.ended) return;
+  clearTimeout(player.timer);
   player.stillStarted = performance.now();
   player.timer = setTimeout(advancePlayer, player.stillLeft);
 }
 
-function showStill(shot) {
+async function showStill(shot) {
+  const sequence = ++player.sequence;
   stopPlayerVideo();
-  playerImage.src = shot.url;
   playerImage.hidden = false;
+  player.stillReady = false;
   player.stillLeft = STILL_SHOT_MS;
+  if (!(await bindMedia(playerImage, shot.url, "image"))) return;
+  try {
+    await playerImage.decode();
+  } catch {
+    if (sequence === player.sequence) $("player-caption").textContent = `Shot ${player.index + 1} · Image unavailable`;
+  }
+  if (sequence !== player.sequence || !playerDialog.open) return;
+  player.stillReady = true;
   startStillTimer();
 }
 
-function showShot(index) {
-  clearTimeout(player.timer);
-  const shot = story[index];
-  if (!shot) return playerDialog.close();
-  Object.assign(player, { index, ended: false, paused: false });
-  $("player-caption").textContent = `Shot ${index + 1} of ${story.length}${shot.prompt ? ` — ${shot.prompt}` : ""}`;
-
-  if (shot.videoUrl) {
-    playerImage.hidden = true;
-    playerVideo.hidden = false;
-    playerVideo.poster = shot.url;
-    playerVideo.src = shot.videoUrl;
-    playerVideo.play().catch((err) => {
-      // The browser refused to start playback by itself: wait for the Play button.
-      if (err?.name === "NotAllowedError" && player.index === index) {
-        player.paused = true;
-        updatePlayerToggle();
-      }
-    });
-  } else {
-    showStill(shot);
+async function playCurrentVideo() {
+  const sequence = player.sequence;
+  try {
+    await playerVideo.play();
+  } catch (err) {
+    if (sequence !== player.sequence || !playerDialog.open) return;
+    if (err.name === "NotAllowedError") {
+      player.paused = true;
+      updatePlayerToggle();
+    } else if (err.name !== "AbortError") {
+      showStill(player.shots[player.index]);
+    }
   }
+}
 
-  const next = story[index + 1];
-  if (next?.videoUrl) preloader.src = next.videoUrl;
-  else if (next) new Image().src = next.url;
+async function showShot(index) {
+  clearTimeout(player.timer);
+  const shot = player.shots[index];
+  if (!shot) return playerDialog.close();
+  const sequence = ++player.sequence;
+  Object.assign(player, { index, ended: false, paused: false, stillReady: false });
+  $("player-caption").textContent = `Shot ${index + 1} of ${player.shots.length}${shot.prompt ? " — " + shot.prompt : ""}`;
   updatePlayerToggle();
+  if (!shot.videoUrl) return showStill(shot);
+  playerImage.hidden = true;
+  releaseMedia(playerImage);
+  stopPlayerVideo();
+  playerVideo.hidden = false;
+  playerVideo.poster = shot.url;
+  if (!(await bindMedia(playerVideo, shot.videoUrl, "video"))) return;
+  if (sequence === player.sequence && playerDialog.open && !player.paused) playCurrentVideo();
 }
 
 function advancePlayer() {
-  if (player.index + 1 < story.length) return showShot(player.index + 1);
+  if (player.paused || !playerDialog.open) return;
+  if (player.index + 1 < player.shots.length) return showShot(player.index + 1);
   player.ended = true;
   updatePlayerToggle();
 }
@@ -1496,8 +1952,8 @@ function setPlayerPaused(paused) {
   player.paused = paused;
   if (!playerVideo.hidden) {
     if (paused) playerVideo.pause();
-    else playerVideo.play().catch(() => {});
-  } else if (paused) {
+    else if (playerVideo.hasAttribute("src")) playCurrentVideo();
+  } else if (paused && player.stillReady) {
     clearTimeout(player.timer);
     player.stillLeft = Math.max(0, player.stillLeft - (performance.now() - player.stillStarted));
   } else {
@@ -1509,18 +1965,19 @@ function setPlayerPaused(paused) {
 playerVideo.addEventListener("ended", advancePlayer);
 playerVideo.addEventListener("error", () => {
   // The clip is gone or unplayable: hold the shot's still image instead.
-  const shot = story[player.index];
+  const shot = player.shots[player.index];
   if (playerDialog.open && !playerVideo.hidden && shot) showStill(shot);
 });
 
 $("story-play").addEventListener("click", () => {
   if (!story.length) return;
+  player.shots = structuredClone(story);
   playerDialog.showModal();
   showShot(0);
 });
 $("player-toggle").addEventListener("click", () => (player.ended ? showShot(0) : setPlayerPaused(!player.paused)));
 $("player-prev").addEventListener("click", () => showShot(Math.max(0, player.index - 1)));
-$("player-next").addEventListener("click", () => showShot(Math.min(story.length - 1, player.index + 1)));
+$("player-next").addEventListener("click", () => showShot(Math.min(player.shots.length - 1, player.index + 1)));
 $("player-close").addEventListener("click", () => playerDialog.close());
 playerDialog.addEventListener("click", (e) => {
   if (e.target === playerDialog) playerDialog.close(); // click on the backdrop
@@ -1532,18 +1989,17 @@ playerDialog.addEventListener("keydown", (e) => {
 playerDialog.addEventListener("close", () => {
   clearTimeout(player.timer);
   stopPlayerVideo();
-  preloader.removeAttribute("src");
-  preloader.load();
+  player.sequence++;
+  player.shots = [];
   playerImage.hidden = true;
-  playerImage.removeAttribute("src");
+  releaseMedia(playerImage);
 });
 
 // ---------- init ----------
-renderGallery();
-renderStory();
-initConfig().then(() => {
-  // Pick up jobs that were still running when the page was last closed.
-  for (const item of gallery) {
-    if (item.status === "pending") trackJob(item, { immediate: true });
-  }
-});
+if (secureContextReady) {
+  initProject();
+  initConfig().then(() => {
+    configLoaded = true;
+    if (initialized) resumeSavedJobs();
+  });
+}

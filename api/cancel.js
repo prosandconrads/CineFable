@@ -4,6 +4,7 @@
 "use strict";
 
 const {
+  HttpError,
   route,
   json,
   readJsonBody,
@@ -31,6 +32,10 @@ module.exports = route({
 
     const { status, data } = await falFetch(`${base}/cancel`, key, { method: "PUT" });
     if (!Object.hasOwn(OUTCOMES, status)) throw upstreamError(status, data, source);
+    // Only a confirmed queue removal is safe for the client to forget.
+    if (status === 200 && data?.status !== "OK") {
+      throw new HttpError(502, "fal.ai didn't confirm cancellation.", { code: "upstream_error" });
+    }
     json(res, 200, { status: OUTCOMES[status] });
   },
 });

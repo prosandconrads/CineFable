@@ -9,7 +9,8 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div class="layout">
+  <p id="unsafe-context" class="form-error" role="alert" hidden>Open CineFable over HTTPS or on localhost before entering credentials or generating media.</p>
+  <div class="layout" inert>
     <!-- ============ LEFT: inputs & parameters ============ -->
     <aside class="panel">
       <header class="panel-header">
@@ -96,7 +97,9 @@
         </div>
 
         <p id="img-error" class="form-error" role="alert" hidden></p>
-        <button type="submit" id="img-generate" class="generate-btn">Generate Image</button>
+        <button type="button" id="img-accept" class="bar-btn acknowledge" hidden>Continue with the references shown</button>
+        <output id="img-cost" class="estimate" aria-live="polite"></output>
+        <button type="submit" id="img-generate" class="generate-btn" disabled>Generate Image</button>
       </form>
 
       <!-- ===== Mode 2: Happy Horse ===== -->
@@ -113,6 +116,8 @@
             </div>
           </div>
           <small id="vid-shot-note" class="field-note" hidden></small>
+          <small>At least 300 px on each side · 1:2.5 to 2.5:1 · up to 10 MB</small>
+          <button type="button" id="vid-crop" class="bar-btn" hidden>Center crop to fit</button>
           <input type="file" id="vid-source-input" accept="image/jpeg,image/png,image/bmp,image/webp" hidden />
         </div>
 
@@ -140,7 +145,8 @@
         </div>
 
         <p id="vid-error" class="form-error" role="alert" hidden></p>
-        <button type="submit" id="vid-generate" class="generate-btn horse">Generate Video</button>
+        <output id="vid-cost" class="estimate" aria-live="polite"></output>
+        <button type="submit" id="vid-generate" class="generate-btn horse" disabled>Generate Video</button>
       </form>
 
       <footer class="panel-footer">
@@ -180,10 +186,16 @@
           <button type="button" class="gallery-tab" data-gview="video">Videos</button>
         </div>
         <div class="gallery-tools">
-          <button type="button" id="download-all" class="bar-btn" title="Save every file in this view to your downloads folder" hidden>⬇ Save all</button>
+          <button type="button" id="download-all" class="bar-btn" title="Download this view as one ZIP archive" hidden>Save all (.zip)</button>
           <button type="button" id="clear-gallery" class="bar-btn danger" title="Remove finished items from this view">Clear</button>
         </div>
       </div>
+      <div class="backup-bar">
+        <span id="backup-status" role="status">Opening local project…</span>
+        <button type="button" id="backup-retry" class="bar-btn" hidden>Retry saving</button>
+        <button type="button" id="export-project" class="bar-btn" title="Download shot order, settings and available media as a ZIP">Export project</button>
+      </div>
+      <div id="storage-warning" role="alert" class="form-error" hidden>Changes are unsaved. Keep this tab open, free up browser storage and retry, or export your project.</div>
       <div id="gallery" class="gallery"></div>
       <p id="gallery-empty" class="gallery-empty">Nothing here yet — generate something ✨</p>
     </main>
@@ -201,6 +213,16 @@
       </div>
     </section>
   </div>
+
+  <dialog id="attach-dialog" class="attach-dialog" aria-labelledby="attach-heading">
+    <h2 id="attach-heading">Attach video to a shot</h2>
+    <label class="field"><span>Story shot</span><select id="attach-shot"></select></label>
+    <p id="attach-note"></p>
+    <div class="row">
+      <button type="button" id="attach-dismiss" class="bar-btn">Cancel</button>
+      <button type="button" id="attach-confirm" class="bar-btn play">Attach video</button>
+    </div>
+  </dialog>
 
   <!-- ============ story player ============ -->
   <dialog id="player" class="player" aria-label="Story player">
@@ -221,6 +243,8 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
+  <script src="project.js"></script>
+  <script src="backup.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

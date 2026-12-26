@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 
 const { lib, USER_KEY, configure, startServer, call, post, mockFal } = require("./helpers.js");
-const { resolveStatic } = require("../server.js");
+const { createServer, resolveStatic } = require("../server.js");
 
 const PUBLIC_DIR = path.join(__dirname, "..", "public");
 
@@ -93,6 +93,14 @@ test("unknown API routes return JSON 404s", async () => {
   const res = await call(server.port, { path: "/api/nope" });
   assert.equal(res.status, 404);
   assert.equal(typeof res.json.error, "string");
+});
+
+test("network binds require HTTPS and partial TLS settings fail closed", () => {
+  for (const options of [{ loopbackOnly: false }, { keyFile: "key.pem" }, { certFile: "cert.pem" }]) {
+    assert.throws(() => createServer(options), /TLS_CERT_FILE and TLS_KEY_FILE/);
+  }
+  const publicPath = path.join(PUBLIC_DIR, "app.js");
+  assert.throws(() => createServer({ certFile: publicPath, keyFile: publicPath }), /outside public/);
 });
 
 test("oversized uploads get a JSON 413 instead of exhausting memory", async () => {

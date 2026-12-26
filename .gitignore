@@ -1,5 +1,9 @@
 # Secrets
 .env
+*.key
+*.pem
+*.pfx
+*.p12
 
 # Generated output
 exports/
